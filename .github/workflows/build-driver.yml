@@ -9,115 +9,150 @@ on:
       kernel_branch:
         description: "kernel branch"
         default: "esp"
+      defconfig:
+        description: "kernel defconfig (only used if device.config is absent)"
+        default: "camellian_esp_defconfig"
 
 env:
   KERNEL_REPO:   ${{ github.event.inputs.kernel_repo }}
   KERNEL_BRANCH: ${{ github.event.inputs.kernel_branch }}
-  LOCALVERSION_VAL: "-esp"
-  CLANG_URL: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz"
+  DEFCONFIG:     ${{ github.event.inputs.defconfig }}
+  CLANG_REPO:    "https://github.com/msft-mirror-aosp/platform.prebuilts.clang.host.linux-x86.git"
+  CLANG_REF:     "4114ce222c83ba93e9c12c91c6ced2541b28f88c"
+  GCC_REPO:      "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git"
+  GCC_BRANCH:    "lineage-19.1"
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
 
-      - name: Checkout driver repo (raw git + token, bypasses sha256 checkout bug)
+      # ---- 1. Checkout driver repo (raw git + token, bypasses sha256 checkout bug) ----
+      - name: Checkout driver repo
         run: |
           git clone --depth=1 --branch "${GITHUB_REF_NAME:-main}" \
             "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
 
+      # ---- 2. Clone kernel ----
       - name: Clone kernel
         run: |
-          git clone --depth=1 --branch "${KERNEL_BRANCH}" \
-            "https://x-access-token:${{ secrets.KERNEL_TOKEN || github.token }}@${KERNEL_REPO#https://}" kernel
+          git clone --depth=1 --branch "${KERNEL_BRANCH}" "$KERNEL_REPO" kernel
 
-      - name: Install deps
+      # ---- 3. Dependencies (exact list from build.sh) ----
+      - name: Install build dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq make bc flex bison libssl-dev python3 curl git kmod
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            bc bison build-essential ccache curl flex git \
+            libelf-dev libssl-dev libncurses-dev lld make \
+            python3 rsync unzip zip device-tree-compiler \
+            gcc g++ liblz4-tool kmod
 
-      - name: Fetch exact toolchain (clang r383902 + lld 11.0.1)
+      # ---- 4. Fetch AOSP clang r383902 (same sparse-checkout as build.sh) ----
+      - name: Fetch AOSP clang r383902
         run: |
-          mkdir -p /opt/tc
-          curl -fsSL "$CLANG_URL" -o /tmp/clang.tar.gz
-          tar -xzf /tmp/clang.tar.gz -C /opt/tc
-          ls /opt/tc
-          /opt/tc/clang-r383902/bin/clang --version
-          /opt/tc/clang-r383902/bin/ld.lld --version
+          mkdir -p kernel/prebuilts/clang/host/linux-x86
+          cd kernel/prebuilts/clang/host/linux-x86
+          git init -q
+          git remote add origin "$CLANG_REPO"
+          git sparse-checkout init --cone
+          git sparse-checkout set clang-r383902
+          git fetch --depth=1 --filter=blob:none origin "$CLANG_REF"
+          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
 
-      - name: Export toolchain to PATH
-        run: echo "/opt/tc/clang-r383902/bin" >> $GITHUB_PATH
+      # ---- 5. Fetch Android GCC 4.9 (same repo/branch as build.sh) ----
+      - name: Fetch Android GCC 4.9
+        run: |
+          mkdir -p kernel/prebuilts/gcc/linux-x86/aarch64
+          cd kernel/prebuilts/gcc/linux-x86/aarch64
+          git clone --depth 1 --branch "$GCC_BRANCH" "$GCC_REPO" aarch64-linux-android-4.9
 
-      - name: Configure kernel
+      # ---- 6. Export toolchain paths ----
+      - name: Export toolchain paths
+        run: |
+          CLANG_BIN="$GITHUB_WORKSPACE/kernel/prebuilts/clang/host/linux-x86/clang-r383902/bin"
+          GCC_BIN="$GITHUB_WORKSPACE/kernel/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin"
+          echo "$CLANG_BIN" >> $GITHUB_PATH
+          echo "$GCC_BIN"  >> $GITHUB_PATH
+          chmod +x "$CLANG_BIN/clang" "$CLANG_BIN/ld.lld" \
+                   "$GCC_BIN/aarch64-linux-androidkernel-gcc"
+
+      - name: Show toolchain versions
+        run: |
+          clang --version
+          ld.lld --version
+          aarch64-linux-androidkernel-gcc --version
+
+      # ---- 7. Generate .config ----
+      # Uses device.config if present (exact phone config -> exact vermagic),
+      # otherwise falls back to the defconfig from the kernel source.
+      - name: Generate kernel .config
         working-directory: kernel
         run: |
-          cp "$GITHUB_WORKSPACE/device.config" .config
-          # clear CONFIG_LOCALVERSION so vermagic does not double
-          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=""/' .config
-          sed -i 's/^CONFIG_CROSS_COMPILE=.*/CONFIG_CROSS_COMPILE=""/' .config
-          make ARCH=arm64 olddefconfig
-
-      - name: Prepare symvers — fast path or full build
-        working-directory: kernel
-        env:
-          CC: clang
-          LD: ld.lld
-          AR: llvm-ar
-          NM: llvm-nm
-          OBJCOPY: llvm-objcopy
-          OBJDUMP: llvm-objdump
-          STRIP: llvm-strip
-          HOSTCC: gcc
-          HOSTCXX: g++
-          CROSS_COMPILE: aarch64-linux-gnu-
-          CLANG_TRIPLE: aarch64-linux-gnu-
-        run: |
-          if [ -f "$GITHUB_WORKSPACE/kernel.Module.symvers" ]; then
-            echo "FAST PATH: using kernel.Module.symvers"
-            cp "$GITHUB_WORKSPACE/kernel.Module.symvers" Module.symvers
-            make -j$(nproc) ARCH=arm64 LOCALVERSION="${LOCALVERSION_VAL}" \
-              KCFLAGS="-mno-outline-atomics -Wno-error" modules_prepare
+          mkdir -p out
+          if [ -f "$GITHUB_WORKSPACE/device.config" ]; then
+            echo "Using device.config (exact phone config)"
+            cp "$GITHUB_WORKSPACE/device.config" out/.config
+            sed -i 's/^CONFIG_CROSS_COMPILE=.*/CONFIG_CROSS_COMPILE=""/' out/.config
+            make O=out ARCH=arm64 olddefconfig
           else
-            echo "FULL PATH: building vmlinux + modules for real Module.symvers"
-            make -j$(nproc) ARCH=arm64 LOCALVERSION="${LOCALVERSION_VAL}" \
-              KCFLAGS="-mno-outline-atomics -Wno-error" vmlinux
-            make -j$(nproc) ARCH=arm64 LOCALVERSION="${LOCALVERSION_VAL}" \
-              KCFLAGS="-mno-outline-atomics -Wno-error" modules
+            echo "Using defconfig: $DEFCONFIG"
+            make O=out ARCH=arm64 "$DEFCONFIG"
           fi
 
-      - name: Build driver module
-        env:
-          CC: clang
-          LD: ld.lld
-          AR: llvm-ar
-          NM: llvm-nm
-          OBJCOPY: llvm-objcopy
-          OBJDUMP: llvm-objdump
-          STRIP: llvm-strip
-          CROSS_COMPILE: aarch64-linux-gnu-
-          CLANG_TRIPLE: aarch64-linux-gnu-
+      # ---- 8. Install kernel headers (same as build.sh) ----
+      - name: Install kernel headers
+        working-directory: kernel
         run: |
-          make -C kernel M="$PWD" ARCH=arm64 LOCALVERSION="${LOCALVERSION_VAL}" \
-            KCFLAGS="-mno-outline-atomics -Wno-error" modules
+          make O=out ARCH=arm64 headers_install
+          test -f out/usr/include/linux/unistd.h
 
-      - name: Strip + verify
+      # ---- 9. Build kernel + modules (Image.gz-dtb + Module.symvers) ----
+      - name: Build kernel + modules
+        working-directory: kernel
+        env:
+          GCC_BIN: ${{ github.workspace }}/kernel/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin
+        run: |
+          make -j$(nproc) O=out ARCH=arm64 \
+            LOCALVERSION= \
+            CC=clang LD=ld.lld NM=llvm-nm OBJCOPY=llvm-objcopy \
+            AR=llvm-ar OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE="$GCC_BIN/aarch64-linux-androidkernel-" \
+            Image.gz-dtb modules
+
+      # ---- 10. Build paradise driver module against out/ ----
+      - name: Build paradise driver module
+        env:
+          GCC_BIN: ${{ github.workspace }}/kernel/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin
+        run: |
+          make -C kernel O=out M="$PWD" \
+            ARCH=arm64 LOCALVERSION= \
+            CC=clang LD=ld.lld NM=llvm-nm OBJCOPY=llvm-objcopy \
+            AR=llvm-ar OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE="$GCC_BIN/aarch64-linux-androidkernel-" \
+            KCFLAGS="-mno-outline-atomics -Wno-error" \
+            modules
+
+      # ---- 11. Strip + verify ----
+      - name: Strip + verify driver.ko
         run: |
           llvm-strip --strip-debug driver.ko
           echo "== vermagic =="
-          modinfo driver.ko | grep -E 'vermagic|module_layout' || true
+          modinfo driver.ko | grep -E 'vermagic|license|description' || true
           echo "== module_layout CRC =="
           modprobe --dump-modversions driver.ko 2>/dev/null | grep module_layout || true
           echo "== kallsyms_lookup_name refs (must be empty) =="
           if llvm-nm -u driver.ko | grep -q kallsyms_lookup_name; then
             echo "FAIL: kallsyms_lookup_name referenced"; exit 1
-          else
-            echo "clean"
           fi
-          ls -l driver.ko
+          echo "clean"
+          ls -lh driver.ko
 
-      - name: Upload artifact
+      # ---- 12. Upload ----
+      - name: Upload driver.ko
         uses: actions/upload-artifact@v4
         with:
           name: paradise-driver
           path: driver.ko
-          
