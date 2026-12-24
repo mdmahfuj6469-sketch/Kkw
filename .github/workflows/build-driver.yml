@@ -1,0 +1,123 @@
+name: build-driver
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "kernel git repo"
+        default: "https://github.com/sigmahfuj/camellia_esp_kernel.git"
+      kernel_branch:
+        description: "kernel branch"
+        default: "esp"
+
+env:
+  KERNEL_REPO:   ${{ github.event.inputs.kernel_repo }}
+  KERNEL_BRANCH: ${{ github.event.inputs.kernel_branch }}
+  LOCALVERSION_VAL: "-esp"
+  CLANG_URL: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+
+      - name: Checkout driver repo (raw git + token, bypasses sha256 checkout bug)
+        run: |
+          git clone --depth=1 --branch "${GITHUB_REF_NAME:-main}" \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+
+      - name: Clone kernel
+        run: |
+          git clone --depth=1 --branch "${KERNEL_BRANCH}" \
+            "https://x-access-token:${{ secrets.KERNEL_TOKEN || github.token }}@${KERNEL_REPO#https://}" kernel
+
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq make bc flex bison libssl-dev python3 curl git kmod
+
+      - name: Fetch exact toolchain (clang r383902 + lld 11.0.1)
+        run: |
+          mkdir -p /opt/tc
+          curl -fsSL "$CLANG_URL" -o /tmp/clang.tar.gz
+          tar -xzf /tmp/clang.tar.gz -C /opt/tc
+          ls /opt/tc
+          /opt/tc/clang-r383902/bin/clang --version
+          /opt/tc/clang-r383902/bin/ld.lld --version
+
+      - name: Export toolchain to PATH
+        run: echo "/opt/tc/clang-r383902/bin" >> $GITHUB_PATH
+
+      - name: Configure kernel
+        working-directory: kernel
+        run: |
+          cp "$GITHUB_WORKSPACE/device.config" .config
+          # clear CONFIG_LOCALVERSION so vermagic does not double
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=""/' .config
+          sed -i 's/^CONFIG_CROSS_COMPILE=.*/CONFIG_CROSS_COMPILE=""/' .config
+          make ARCH=arm64 olddefconfig
+
+      - name: Prepare symvers — fast path or full build
+        working-directory: kernel
+        env:
+          CC: clang
+          LD: ld.lld
+          AR: llvm-ar
+          NM: llvm-nm
+          OBJCOPY: llvm-objcopy
+          OBJDUMP: llvm-objdump
+          STRIP: llvm-strip
+          HOSTCC: gcc
+          HOSTCXX: g++
+          CROSS_COMPILE: aarch64-linux-gnu-
+          CLANG_TRIPLE: aarch64-linux-gnu-
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/kernel.Module.symvers" ]; then
+            echo "FAST PATH: using kernel.Module.symvers"
+            cp "$GITHUB_WORKSPACE/kernel.Module.symvers" Module.symvers
+            make -j$(nproc) ARCH=arm64 LOCALVERSION="${LOCALVERSION_VAL}" \
+              KCFLAGS="-mno-outline-atomics -Wno-error" modules_prepare
+          else
+            echo "FULL PATH: building vmlinux + modules for real Module.symvers"
+            make -j$(nproc) ARCH=arm64 LOCALVERSION="${LOCALVERSION_VAL}" \
+              KCFLAGS="-mno-outline-atomics -Wno-error" vmlinux
+            make -j$(nproc) ARCH=arm64 LOCALVERSION="${LOCALVERSION_VAL}" \
+              KCFLAGS="-mno-outline-atomics -Wno-error" modules
+          fi
+
+      - name: Build driver module
+        env:
+          CC: clang
+          LD: ld.lld
+          AR: llvm-ar
+          NM: llvm-nm
+          OBJCOPY: llvm-objcopy
+          OBJDUMP: llvm-objdump
+          STRIP: llvm-strip
+          CROSS_COMPILE: aarch64-linux-gnu-
+          CLANG_TRIPLE: aarch64-linux-gnu-
+        run: |
+          make -C kernel M="$PWD" ARCH=arm64 LOCALVERSION="${LOCALVERSION_VAL}" \
+            KCFLAGS="-mno-outline-atomics -Wno-error" modules
+
+      - name: Strip + verify
+        run: |
+          llvm-strip --strip-debug driver.ko
+          echo "== vermagic =="
+          modinfo driver.ko | grep -E 'vermagic|module_layout' || true
+          echo "== module_layout CRC =="
+          modprobe --dump-modversions driver.ko 2>/dev/null | grep module_layout || true
+          echo "== kallsyms_lookup_name refs (must be empty) =="
+          if llvm-nm -u driver.ko | grep -q kallsyms_lookup_name; then
+            echo "FAIL: kallsyms_lookup_name referenced"; exit 1
+          else
+            echo "clean"
+          fi
+          ls -l driver.ko
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: paradise-driver
+          path: driver.ko
+          
