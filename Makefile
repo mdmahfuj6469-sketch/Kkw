@@ -1,18 +1,21 @@
-# language: Makefile, kbuild out-of-tree module
-obj-m += driver.o
-
-# clang 11 on arm64 must not emit outline atomics — 4.14 kernel has none
-ccflags-y += $(call cc-option,-mno-outline-atomics,)
-
-KDIR          ?= ../kernel
-PWD           := $(shell pwd)
+# language: Makefile, out-of-tree kbuild module
+ifeq ($(KERNELRELEASE),)
+# ---- direct invocation: `make` in this folder ----
+KDIR          ?= kernel
+O             ?= out
 ARCH          ?= arm64
 CROSS_COMPILE ?= aarch64-linux-gnu-
 LOCALVERSION  ?= -esp
 
 all:
-	$(MAKE) -C $(KDIR) M=$(PWD) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) \
-		LOCALVERSION=$(LOCALVERSION) KCFLAGS="-mno-outline-atomics -Wno-error" modules
+	$(MAKE) -C $(KDIR) O=$(O) M=$(PWD) ARCH=$(ARCH) \
+		CROSS_COMPILE=$(CROSS_COMPILE) LOCALVERSION=$(LOCALVERSION) \
+		KCFLAGS="-mno-outline-atomics -Wno-error" modules
 
 clean:
-	$(MAKE) -C $(KDIR) M=$(PWD) clean
+	$(MAKE) -C $(KDIR) O=$(O) M=$(PWD) clean
+else
+# ---- kbuild invocation (make -C kernel M=$PWD modules) ----
+ccflags-y += $(call cc-option,-mno-outline-atomics,)
+obj-m     += driver.o
+endif
